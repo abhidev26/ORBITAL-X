@@ -1,26 +1,27 @@
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
+
 import {
+  Activity,
+  AlertTriangle,
   BrainCircuit,
   BriefcaseBusiness,
   ChartNoAxesCombined,
+  CheckCircle2,
   Cloud,
   Cpu,
   Gauge,
   LayoutDashboard,
   LifeBuoy,
+  Loader2,
   Network,
+  Search,
   Settings,
   ShieldCheck,
   Users,
   Zap,
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  Loader2,
-  Search,
 } from 'lucide-react';
 
 const API =
@@ -36,9 +37,176 @@ type AnomalyResult = {
   warning?: string;
 };
 
+type MonitoringData = {
+  success: boolean;
+  timestamp: string;
+  system: {
+    hostname: string;
+    platform: string;
+    uptimeSeconds: number;
+    cpuPercent: number;
+    memory: {
+      totalBytes: number;
+      usedBytes: number;
+      freeBytes: number;
+      usedPercent: number;
+    };
+    processMemory: {
+      rssBytes: number;
+      heapUsedBytes: number;
+    };
+  };
+  services: {
+    api: string;
+    ml: string;
+  };
+  collectionDurationMs: number;
+};
+
+type HistoryItem = {
+  time: string;
+  cpu: number;
+  memory: number;
+};
+
+const navigation = [
+  {
+    label: 'OVERVIEW',
+    items: [
+      ['Overview', LayoutDashboard],
+      ['Employees', Users],
+      ['Projects', BriefcaseBusiness],
+      ['Incidents', LifeBuoy],
+    ],
+  },
+  {
+    label: 'INTELLIGENCE',
+    items: [
+      ['AI Assistant', BrainCircuit],
+      ['Infrastructure', Cloud],
+      ['Analytics', ChartNoAxesCombined],
+      ['Integrations', Network],
+    ],
+  },
+  {
+    label: 'ADMINISTRATION',
+    items: [
+      ['Security', ShieldCheck],
+      ['Settings', Settings],
+    ],
+  },
+] as const;
+
+function formatBytes(bytes: number) {
+  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+}
+
+function formatUptime(seconds: number) {
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+
+  return `${days}d ${hours}h ${minutes}m`;
+}
+
+function ServiceStatus({
+  name,
+  status,
+}: {
+  name: string;
+  status?: string;
+}) {
+  const operational = status === 'operational';
+  const degraded = status === 'degraded';
+
+  return (
+    <div className="status-row">
+      <span>
+        <i
+          className={`dot ${
+            operational ? '' : degraded ? 'warn' : 'bad'
+          }`}
+        />
+        {name}
+      </span>
+
+      <span
+        className={
+          operational
+            ? 'service-good'
+            : degraded
+              ? 'service-warn'
+              : 'service-bad'
+        }
+      >
+        {status ?? 'Checking'}
+      </span>
+    </div>
+  );
+}
+
+function HistoryChart({
+  title,
+  values,
+  type,
+}: {
+  title: string;
+  values: HistoryItem[];
+  type: 'cpu' | 'memory';
+}) {
+  return (
+    <section className="panel">
+      <h2 className="section-title">{title}</h2>
+
+      <div className="live-chart">
+        {values.map((item, index) => {
+          const value = item[type];
+
+          return (
+            <div
+              className="live-chart-column"
+              key={`${item.time}-${index}`}
+            >
+              <div
+                className={`live-chart-bar ${
+                  type === 'memory' ? 'memory-chart-bar' : ''
+                }`}
+                style={{
+                  height: `${Math.max(value, 2)}%`,
+                }}
+                title={`${value}% at ${item.time}`}
+              />
+
+              <span>{value}%</span>
+            </div>
+          );
+        })}
+      </div>
+
+      <p className="sub">
+        Last {values.length} readings · 5-second interval
+      </p>
+    </section>
+  );
+}
+
 export default function Home() {
+  // API health
   const [health, setHealth] = useState('Checking');
 
+  // Live infrastructure monitoring
+  const [monitoring, setMonitoring] =
+    useState<MonitoringData | null>(null);
+
+  const [monitoringError, setMonitoringError] = useState('');
+
+  const [apiLatency, setApiLatency] = useState<number | null>(null);
+
+  const [lastUpdated, setLastUpdated] = useState('');
+
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+
+  // AI Assistant
   const [question, setQuestion] = useState(
     'Summarize the current IT operations status.'
   );
@@ -50,7 +218,7 @@ export default function Home() {
   const [provider, setProvider] = useState('openai');
   const [busy, setBusy] = useState(false);
 
-  // ML anomaly detection state
+  // AI Anomaly Detection
   const [cpu, setCpu] = useState('95');
   const [memory, setMemory] = useState('90');
   const [requests, setRequests] = useState('500');
@@ -58,23 +226,124 @@ export default function Home() {
 
   const [mlBusy, setMlBusy] = useState(false);
   const [mlError, setMlError] = useState('');
+
   const [mlResult, setMlResult] =
     useState<AnomalyResult | null>(null);
 
+  // Initial API health check
   useEffect(() => {
-    fetch(`${API}/health`)
-      .then((response) => {
-        if (!response.ok) throw new Error('API unavailable');
-        return response.json();
-      })
-      .then((data) => {
-        setHealth(
-          data.status === 'ok' ? 'Operational' : 'Check API'
-        );
-      })
-      .catch(() => setHealth('API offline'));
+    let active = true;
+
+    async function checkHealth() {
+      try {
+        const response = await fetch(`${API}/health`, {
+          cache: 'no-store',
+        });
+
+        if (!response.ok) {
+          throw new Error('API unavailable');
+        }
+
+        const data = await response.json();
+
+        if (active) {
+          setHealth(
+            data.status === 'ok' ? 'Operational' : 'Check API'
+          );
+        }
+      } catch {
+        if (active) {
+          setHealth('API offline');
+        }
+      }
+    }
+
+    checkHealth();
+
+    return () => {
+      active = false;
+    };
   }, []);
 
+  // Live monitoring: refresh every five seconds
+  useEffect(() => {
+    let active = true;
+    let inFlight = false;
+
+    async function loadMonitoring() {
+      if (inFlight) return;
+
+      inFlight = true;
+
+      const started = performance.now();
+
+      try {
+        const response = await fetch(
+          `${API}/monitoring/overview`,
+          { cache: 'no-store' }
+        );
+
+        const elapsed = Math.round(
+          performance.now() - started
+        );
+
+        if (!response.ok) {
+          throw new Error('Monitoring endpoint unavailable');
+        }
+
+        const data: MonitoringData = await response.json();
+
+        if (!active) return;
+
+        setMonitoring(data);
+        setMonitoringError('');
+        setApiLatency(elapsed);
+        setLastUpdated(new Date().toLocaleTimeString());
+
+        setHealth(
+          data.services.api === 'operational'
+            ? 'Operational'
+            : 'API offline'
+        );
+
+        setHistory((previous) => [
+          ...previous,
+          {
+            time: new Date().toLocaleTimeString(),
+            cpu: data.system.cpuPercent,
+            memory: data.system.memory.usedPercent,
+          },
+        ].slice(-12));
+
+      } catch (error) {
+        if (!active) return;
+
+        setMonitoringError(
+          error instanceof Error
+            ? error.message
+            : 'Monitoring request failed'
+        );
+
+        setHealth('API offline');
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    loadMonitoring();
+
+    const timer = window.setInterval(
+      loadMonitoring,
+      5000
+    );
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // AI Assistant request
   async function askAI() {
     setBusy(true);
     setAnswer('ORBIT AI is analyzing your request...');
@@ -109,7 +378,8 @@ export default function Home() {
     }
   }
 
-  async function detectAnomaly(event: React.FormEvent<HTMLFormElement>) {
+  // AI Anomaly Detection request
+  async function detectAnomaly(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
     const values = [cpu, memory, requests, errors].map(Number);
@@ -123,9 +393,7 @@ export default function Home() {
       values[2] < 0 ||
       values[3] < 0
     ) {
-      setMlError(
-        'Enter valid values. CPU and memory must be between 0 and 100. Request and error rates cannot be negative.'
-      );
+      setMlError('Enter valid CPU, memory, request and error values.');
       return;
     }
 
@@ -170,53 +438,47 @@ export default function Home() {
     }
   }
 
-  const metrics = [
-    ['Total employees', '524', '12 this month', Users],
-    ['Active projects', '28', '4 this quarter', BriefcaseBusiness],
-    ['Open incidents', '07', '3 need attention', LifeBuoy],
-    ['Infrastructure health', '98.6%', '1.2% this week', Gauge],
-  ] as const;
-
-  const nav = [
+  const businessMetrics = [
     {
-      label: 'OVERVIEW',
-      items: [
-        ['Overview', LayoutDashboard],
-        ['Employees', Users],
-        ['Projects', BriefcaseBusiness],
-        ['Incidents', LifeBuoy],
-      ],
+      label: 'Total employees',
+      value: '524',
+      detail: 'Illustrative data',
+      icon: Users,
     },
     {
-      label: 'INTELLIGENCE',
-      items: [
-        ['AI Assistant', BrainCircuit],
-        ['Infrastructure', Cloud],
-        ['Analytics', ChartNoAxesCombined],
-        ['Integrations', Network],
-      ],
+      label: 'Active projects',
+      value: '28',
+      detail: 'Illustrative data',
+      icon: BriefcaseBusiness,
     },
     {
-      label: 'ADMINISTRATION',
-      items: [
-        ['Security', ShieldCheck],
-        ['Settings', Settings],
-      ],
+      label: 'Open incidents',
+      value: '07',
+      detail: 'Illustrative data',
+      icon: LifeBuoy,
     },
-  ] as const;
+    {
+      label: 'Infrastructure',
+      value: monitoring ? 'Live' : 'Waiting',
+      detail: 'Real monitoring',
+      icon: Gauge,
+    },
+  ];
 
   return (
     <div className="shell">
+
+      {/* SIDEBAR */}
       <aside className="sidebar">
         <div className="brand">
           ORBITAL <span>X</span>
         </div>
 
-        <div className="eyebrow" style={{ marginTop: 7 }}>
+        <div className="eyebrow sidebar-subtitle">
           Enterprise command center
         </div>
 
-        {nav.map((group) => (
+        {navigation.map((group) => (
           <div key={group.label}>
             <div className="nav-label">{group.label}</div>
 
@@ -236,27 +498,13 @@ export default function Home() {
           </div>
         ))}
 
-        <div style={{ marginTop: 'auto' }} className="panel">
-          <div
-            style={{
-              display: 'flex',
-              gap: 8,
-              alignItems: 'center',
-              fontSize: 12,
-              color: '#61e6c2',
-            }}
-          >
+        <div className="sidebar-bottom panel">
+          <div className="sidebar-ai">
             <Zap size={15} />
             ORBIT AI CORE
           </div>
 
-          <p
-            style={{
-              fontSize: 11,
-              color: '#8292a9',
-              lineHeight: 1.6,
-            }}
-          >
+          <p className="sub">
             Intelligence services are ready to connect.
           </p>
 
@@ -264,7 +512,10 @@ export default function Home() {
         </div>
       </aside>
 
+      {/* MAIN DASHBOARD */}
       <main className="main">
+
+        {/* HEADER */}
         <header className="topbar">
           <div>
             <div className="eyebrow">
@@ -280,17 +531,14 @@ export default function Home() {
             </div>
           </div>
 
-          <div
-            className="topbar-right"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 12,
-            }}
-          >
+          <div className="topbar-right">
             <span className="pill">
-              <span className="dot" />
-              All systems monitored
+              <i
+                className={`dot ${
+                  monitoring ? '' : 'warn'
+                }`}
+              />
+              {monitoring ? 'Monitoring active' : 'Connecting'}
             </span>
 
             <div className="avatar">AD</div>
@@ -299,140 +547,320 @@ export default function Home() {
 
         {/* BUSINESS METRICS */}
         <div className="grid">
-          {metrics.map(([label, value, detail, Icon]) => (
-            <section className="panel" key={label}>
-              <div className="metric-top">
-                <span>{label}</span>
-                <Icon size={17} color="#61e6c2" />
-              </div>
+          {businessMetrics.map((item) => {
+            const Icon = item.icon;
 
-              <div className="metric">{value}</div>
-              <div className="positive">{detail}</div>
-            </section>
-          ))}
+            return (
+              <section className="panel" key={item.label}>
+                <div className="metric-top">
+                  <span>{item.label}</span>
+                  <Icon size={17} color="#61e6c2" />
+                </div>
+
+                <div className="metric">{item.value}</div>
+                <div className="positive">{item.detail}</div>
+              </section>
+            );
+          })}
         </div>
 
-        {/* OPERATIONS */}
-        <div className="content-grid">
-          <section className="panel">
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-              }}
-            >
+        {/* LIVE INFRASTRUCTURE MONITORING */}
+        <section className="monitoring-section">
+
+          <div className="monitoring-heading">
+            <div>
+              <h2 className="section-title">
+                Live Infrastructure Monitoring
+              </h2>
+
+              <p className="sub">
+                Real system telemetry · Automatic refresh every 5 seconds
+              </p>
+            </div>
+
+            <span className="pill">
+              {monitoringError
+                ? 'Connection issue'
+                : monitoring
+                  ? 'Live monitoring'
+                  : 'Connecting...'}
+            </span>
+          </div>
+
+          {monitoringError && (
+            <div className="monitor-error">
+              <AlertTriangle size={16} />
+              {monitoringError}
+            </div>
+          )}
+
+          {/* LIVE METRIC CARDS */}
+          <div className="monitor-grid">
+
+            <section className="panel monitor-card">
+              <div className="metric-top">
+                CPU Usage
+                <Cpu size={18} color="#61e6c2" />
+              </div>
+
+              <div className="metric">
+                {monitoring
+                  ? `${monitoring.system.cpuPercent}%`
+                  : '--'}
+              </div>
+
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${monitoring?.system.cpuPercent ?? 0}%`,
+                  }}
+                />
+              </div>
+
+              <p className="sub">
+                Host processor utilization
+              </p>
+            </section>
+
+            <section className="panel monitor-card">
+              <div className="metric-top">
+                Memory Usage
+                <Activity size={18} color="#61e6c2" />
+              </div>
+
+              <div className="metric">
+                {monitoring
+                  ? `${monitoring.system.memory.usedPercent}%`
+                  : '--'}
+              </div>
+
+              <div className="progress-track">
+                <div
+                  className="progress-fill memory-fill"
+                  style={{
+                    width: `${monitoring?.system.memory.usedPercent ?? 0}%`,
+                  }}
+                />
+              </div>
+
+              <p className="sub">
+                {monitoring
+                  ? `${formatBytes(monitoring.system.memory.usedBytes)} used`
+                  : 'Waiting for system data'}
+              </p>
+            </section>
+
+            <section className="panel monitor-card">
+              <div className="metric-top">
+                API Response Time
+                <Gauge size={18} color="#61e6c2" />
+              </div>
+
+              <div className="metric">
+                {apiLatency !== null
+                  ? `${apiLatency} ms`
+                  : '--'}
+              </div>
+
+              <p className="sub">
+                Browser-to-monitoring API round-trip time
+              </p>
+            </section>
+
+            <section className="panel monitor-card">
+              <div className="metric-top">
+                System Uptime
+                <Activity size={18} color="#61e6c2" />
+              </div>
+
+              <div className="metric uptime-value">
+                {monitoring
+                  ? formatUptime(monitoring.system.uptimeSeconds)
+                  : '--'}
+              </div>
+
+              <p className="sub">
+                Operating system uptime
+              </p>
+            </section>
+          </div>
+
+          {/* LIVE HISTORY CHARTS */}
+          <div className="content-grid live-chart-grid">
+            <HistoryChart
+              title="CPU Usage History"
+              values={history}
+              type="cpu"
+            />
+
+            <HistoryChart
+              title="Memory Usage History"
+              values={history}
+              type="memory"
+            />
+          </div>
+
+          {/* SERVICE HEALTH */}
+          <section className="panel service-monitor">
+            <div className="monitoring-heading">
               <div>
                 <h2 className="section-title">
-                  Operations activity
+                  Service Health
                 </h2>
-                <div className="sub">
+
+                <p className="sub">
+                  Connected service availability
+                </p>
+              </div>
+
+              <Activity size={19} color="#61e6c2" />
+            </div>
+
+            <ServiceStatus
+              name="NestJS API Gateway"
+              status={monitoring?.services.api}
+            />
+
+            <ServiceStatus
+              name="FastAPI ML Service"
+              status={monitoring?.services.ml}
+            />
+
+            <div className="monitor-footer">
+              <span>
+                Last updated: {lastUpdated || 'Waiting...'}
+              </span>
+
+              <span>
+                Collection duration: {
+                  monitoring
+                    ? `${monitoring.collectionDurationMs} ms`
+                    : '--'
+                }
+              </span>
+            </div>
+
+            {monitoring && (
+              <div className="system-information">
+                <span>Host: {monitoring.system.hostname}</span>
+                <span>Platform: {monitoring.system.platform}</span>
+                <span>
+                  RAM total: {formatBytes(
+                    monitoring.system.memory.totalBytes
+                  )}
+                </span>
+              </div>
+            )}
+          </section>
+        </section>
+
+        {/* OPERATIONS ACTIVITY */}
+        <div className="content-grid">
+          <section className="panel">
+            <div className="section-heading">
+              <div>
+                <h2 className="section-title">
+                  Operations Activity
+                </h2>
+
+                <p className="sub">
                   Illustrative weekly activity · sample data
-                </div>
+                </p>
               </div>
 
               <span className="pill">Last 7 days</span>
             </div>
 
             <div className="chart-bars">
-              {[42, 66, 51, 82, 58, 94, 72].map((height, index) => (
-                <div className="bar-wrap" key={index}>
-                  <div
-                    className="bar"
-                    style={{ height: `${height}%` }}
-                  />
-                  <span className="bar-label">
-                    {['Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed'][index]}
-                  </span>
-                </div>
-              ))}
+              {[42, 66, 51, 82, 58, 94, 72].map(
+                (height, index) => (
+                  <div className="bar-wrap" key={index}>
+                    <div
+                      className="bar"
+                      style={{ height: `${height}%` }}
+                    />
+
+                    <span className="bar-label">
+                      {[
+                        'Thu',
+                        'Fri',
+                        'Sat',
+                        'Sun',
+                        'Mon',
+                        'Tue',
+                        'Wed',
+                      ][index]}
+                    </span>
+                  </div>
+                )
+              )}
             </div>
           </section>
 
           <section className="panel">
             <h2 className="section-title">
-              Infrastructure status
+              Infrastructure Services
             </h2>
 
-            {[
-              ['API Gateway', 'Operational', ''],
-              ['Primary Database', 'Operational', ''],
-              ['Redis Cache', 'Operational', ''],
-              ['ML Inference Service', 'Operational', ''],
-              ['Background Workers', 'Operational', ''],
-            ].map(([name, status]) => (
-              <div className="status-row" key={name}>
-                <span>
-                  <i className="dot" />
-                  {name}
-                </span>
+            <ServiceStatus
+              name="NestJS API"
+              status={monitoring?.services.api}
+            />
 
-                <span style={{ color: '#61e6c2' }}>
-                  {status}
-                </span>
-              </div>
-            ))}
+            <ServiceStatus
+              name="FastAPI ML"
+              status={monitoring?.services.ml}
+            />
+
+            <ServiceStatus
+              name="Database"
+              status="not-connected"
+            />
+
+            <ServiceStatus
+              name="Redis Cache"
+              status="not-connected"
+            />
+
+            <ServiceStatus
+              name="Background Workers"
+              status="not-connected"
+            />
           </section>
         </div>
 
         {/* AI ANOMALY DETECTION */}
-        <section
-          className="panel"
-          style={{
-            marginTop: 18,
-            border: '1px solid rgba(97,230,194,0.25)',
-          }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              flexWrap: 'wrap',
-              marginBottom: 18,
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-              }}
-            >
-              <BrainCircuit size={24} color="#61e6c2" />
+        <section className="panel anomaly-section">
+
+          <div className="monitoring-heading">
+            <div className="ai-title">
+              <BrainCircuit size={23} color="#61e6c2" />
 
               <div>
-                <h2 className="section-title" style={{ margin: 0 }}>
+                <h2 className="section-title">
                   AI Anomaly Detection
                 </h2>
-                <div className="sub">
+
+                <p className="sub">
                   Machine Learning · Isolation Forest
-                </div>
+                </p>
               </div>
             </div>
 
             <span className="pill">
-              <span className="dot" />
               ML Engine Connected
             </span>
           </div>
 
           <form onSubmit={detectAnomaly}>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns:
-                  'repeat(auto-fit, minmax(180px, 1fr))',
-                gap: 14,
-              }}
-            >
+            <div className="anomaly-grid">
+
               {[
                 {
                   label: 'CPU Usage (%)',
                   value: cpu,
                   setter: setCpu,
-                  icon: Cpu,
                   min: 0,
                   max: 100,
                 },
@@ -440,7 +868,6 @@ export default function Home() {
                   label: 'Memory Usage (%)',
                   value: memory,
                   setter: setMemory,
-                  icon: Activity,
                   min: 0,
                   max: 100,
                 },
@@ -448,73 +875,42 @@ export default function Home() {
                   label: 'Request Rate',
                   value: requests,
                   setter: setRequests,
-                  icon: Network,
                   min: 0,
                 },
                 {
                   label: 'Error Rate',
                   value: errors,
                   setter: setErrors,
-                  icon: AlertTriangle,
                   min: 0,
                 },
-              ].map((item) => {
-                const Icon = item.icon;
+              ].map((item) => (
+                <label className="anomaly-field" key={item.label}>
+                  {item.label}
 
-                return (
-                  <label
-                    key={item.label}
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 9,
-                      fontSize: 12,
-                      color: '#a7b5c8',
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 7,
-                      }}
-                    >
-                      <Icon size={15} color="#61e6c2" />
-                      {item.label}
-                    </span>
-
-                    <input
-                      className="field"
-                      type="number"
-                      min={item.min}
-                      max={item.max}
-                      step="any"
-                      required
-                      value={item.value}
-                      onChange={(event) =>
-                        item.setter(event.target.value)
-                      }
-                    />
-                  </label>
-                );
-              })}
+                  <input
+                    className="field"
+                    type="number"
+                    min={item.min}
+                    max={item.max}
+                    step="any"
+                    required
+                    value={item.value}
+                    onChange={(event) =>
+                      item.setter(event.target.value)
+                    }
+                  />
+                </label>
+              ))}
             </div>
 
             <button
               className="btn"
               type="submit"
               disabled={mlBusy}
-              style={{
-                marginTop: 18,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 9,
-              }}
             >
               {mlBusy ? (
                 <>
-                  <Loader2 size={16} className="animate-spin" />
+                  <Loader2 size={16} className="spin" />
                   Analyzing metrics...
                 </>
               ) : (
@@ -527,61 +923,26 @@ export default function Home() {
           </form>
 
           {mlError && (
-            <div
-              role="alert"
-              style={{
-                marginTop: 16,
-                padding: 14,
-                borderRadius: 9,
-                background: 'rgba(255,90,90,0.10)',
-                color: '#ff8585',
-                fontSize: 13,
-              }}
-            >
-              <AlertTriangle
-                size={16}
-                style={{
-                  display: 'inline',
-                  marginRight: 8,
-                  verticalAlign: 'middle',
-                }}
-              />
+            <div className="monitor-error">
+              <AlertTriangle size={16} />
               {mlError}
             </div>
           )}
 
           {mlResult && (
-            <div
-              style={{
-                marginTop: 20,
-                padding: 18,
-                borderRadius: 12,
-                border: '1px solid rgba(97,230,194,0.2)',
-                background: 'rgba(20,40,55,0.55)',
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  flexWrap: 'wrap',
-                }}
-              >
+            <div className="anomaly-result">
+              <div className="result-heading">
                 <div>
                   <div className="eyebrow">
                     MACHINE LEARNING RESULT
                   </div>
 
                   <h3
-                    style={{
-                      marginTop: 8,
-                      fontSize: 23,
-                      color: mlResult.is_anomaly
-                        ? '#ff8585'
-                        : '#61e6c2',
-                    }}
+                    className={
+                      mlResult.is_anomaly
+                        ? 'result-danger'
+                        : 'result-success'
+                    }
                   >
                     {mlResult.is_anomaly
                       ? 'Anomaly Detected'
@@ -590,65 +951,38 @@ export default function Home() {
                 </div>
 
                 {mlResult.is_anomaly ? (
-                  <AlertTriangle size={34} color="#ff8585" />
+                  <AlertTriangle size={32} color="#ff8585" />
                 ) : (
-                  <CheckCircle2 size={34} color="#61e6c2" />
+                  <CheckCircle2 size={32} color="#61e6c2" />
                 )}
               </div>
 
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns:
-                    'repeat(auto-fit, minmax(150px, 1fr))',
-                  gap: 12,
-                  marginTop: 18,
-                }}
-              >
+              <div className="result-grid">
                 <div className="panel">
-                  <div className="sub">Anomaly Score</div>
+                  <p className="sub">Anomaly Score</p>
                   <div className="metric">
                     {mlResult.anomaly_score}
                   </div>
                 </div>
 
                 <div className="panel">
-                  <div className="sub">ML Algorithm</div>
-                  <div style={{ marginTop: 12, fontSize: 16 }}>
+                  <p className="sub">ML Algorithm</p>
+                  <div className="result-value">
                     {mlResult.model}
                   </div>
                 </div>
 
                 <div className="panel">
-                  <div className="sub">ML Service</div>
-                  <div
-                    style={{
-                      marginTop: 12,
-                      fontSize: 14,
-                      color: '#61e6c2',
-                    }}
-                  >
+                  <p className="sub">ML Service</p>
+                  <div className="result-value">
                     {mlResult.service}
                   </div>
                 </div>
               </div>
 
               {mlResult.warning && (
-                <p
-                  className="sub"
-                  style={{
-                    marginTop: 15,
-                    lineHeight: 1.7,
-                  }}
-                >
-                  <AlertTriangle
-                    size={14}
-                    style={{
-                      display: 'inline',
-                      marginRight: 7,
-                      verticalAlign: 'middle',
-                    }}
-                  />
+                <p className="sub warning-text">
+                  <AlertTriangle size={14} />
                   {mlResult.warning}
                 </p>
               )}
@@ -657,86 +991,77 @@ export default function Home() {
         </section>
 
         {/* INCIDENTS AND AI ASSISTANT */}
-        <div className="content-grid" style={{ marginTop: 18 }}>
+        <div className="content-grid bottom-grid">
+
           <section className="panel">
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-              }}
-            >
-              <h2 className="section-title">Recent incidents</h2>
+            <div className="section-heading">
+              <h2 className="section-title">
+                Recent Incidents
+              </h2>
+
               <span className="pill">Sample records</span>
             </div>
 
             {[
-              ['INC-2048', 'Production API latency elevated', 'Critical', 'critical'],
-              ['INC-2047', 'Worker queue backlog detected', 'High', ''],
-              ['INC-2046', 'Developer access request', 'Low', 'low'],
+              [
+                'INC-2048',
+                'Production API latency elevated',
+                'Critical',
+                'critical',
+              ],
+              [
+                'INC-2047',
+                'Worker queue backlog detected',
+                'High',
+                '',
+              ],
+              [
+                'INC-2046',
+                'Developer access request',
+                'Low',
+                'low',
+              ],
             ].map(([id, title, priority, cls]) => (
               <div className="incident" key={id}>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                  }}
-                >
-                  <span style={{ fontSize: 10, color: '#71829a' }}>
-                    {id}
-                  </span>
-
+                <div className="incident-heading">
+                  <span>{id}</span>
                   <span className={`tag ${cls}`}>
                     {priority}
                   </span>
                 </div>
 
-                <div style={{ fontSize: 13, marginTop: 7 }}>
-                  {title}
-                </div>
+                <p>{title}</p>
 
-                <div className="sub" style={{ marginTop: 5 }}>
+                <div className="sub">
                   Awaiting triage · Demo data
                 </div>
               </div>
             ))}
           </section>
 
+          {/* AI ASSISTANT */}
           <section className="panel">
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 9,
-                marginBottom: 14,
-              }}
-            >
-              <BrainCircuit color="#61e6c2" size={19} />
+            <div className="ai-title">
+              <BrainCircuit size={21} color="#61e6c2" />
 
               <div>
-                <h2 className="section-title" style={{ margin: 0 }}>
+                <h2 className="section-title">
                   ORBIT AI Assistant
                 </h2>
 
-                <div className="sub">
+                <p className="sub">
                   OpenAI + Gemini gateway
-                </div>
+                </p>
               </div>
             </div>
 
-            <div
-              style={{
-                display: 'flex',
-                gap: 8,
-                marginBottom: 9,
-              }}
-            >
+            <div className="ai-controls">
               <select
-                className="field"
+                className="field provider-select"
                 value={provider}
-                onChange={(event) => setProvider(event.target.value)}
-                style={{ width: 125 }}
+                onChange={(event) =>
+                  setProvider(event.target.value)
+                }
               >
                 <option value="openai">ChatGPT</option>
                 <option value="gemini">Gemini</option>
@@ -745,7 +1070,9 @@ export default function Home() {
               <input
                 className="field"
                 value={question}
-                onChange={(event) => setQuestion(event.target.value)}
+                onChange={(event) =>
+                  setQuestion(event.target.value)
+                }
                 placeholder="Ask about operations..."
               />
             </div>
@@ -758,41 +1085,35 @@ export default function Home() {
               {busy ? 'Analyzing...' : 'Ask ORBIT AI'}
             </button>
 
-            <div className="chatbox" style={{ marginTop: 12 }}>
+            <div className="chatbox">
               {answer}
             </div>
 
-            <div className="sub" style={{ marginTop: 8 }}>
+            <p className="sub ai-disclaimer">
               AI output is advisory. Verify operational actions before execution.
-            </div>
+            </p>
           </section>
         </div>
 
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            gap: 12,
-            marginTop: 18,
-            flexWrap: 'wrap',
-          }}
-        >
-          <span className="sub">
+        {/* FOOTER */}
+        <footer className="dashboard-footer">
+          <span>
             ORBITAL X · Enterprise IT Operations Platform
           </span>
 
-          <span className="sub">
+          <span>
             API status:{' '}
-            <span
-              style={{
-                color:
-                  health === 'Operational' ? '#61e6c2' : '#f5bd62',
-              }}
+            <strong
+              className={
+                health === 'Operational'
+                  ? 'service-good'
+                  : 'service-warn'
+              }
             >
               {health}
-            </span>
+            </strong>
           </span>
-        </div>
+        </footer>
       </main>
     </div>
   );
